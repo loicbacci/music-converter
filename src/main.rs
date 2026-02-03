@@ -441,26 +441,30 @@ fn build_plan(config: &Config) -> Result<Plan> {
         let src_meta = fs::metadata(path)?;
         let src_mtime = src_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
 
-        let needs_convert = match fs::metadata(&target_path) {
-            Ok(meta) => meta.modified().unwrap_or(SystemTime::UNIX_EPOCH) < src_mtime,
-            Err(_) => true,
+        let target_meta = fs::metadata(&target_path).ok();
+        let target_exists = target_meta.is_some();
+        let needs_convert = match target_meta {
+            Some(meta) => meta.modified().unwrap_or(SystemTime::UNIX_EPOCH) < src_mtime,
+            None => true,
         };
 
         if needs_convert {
-            let target_exists = target_path.exists();
-            if config.tags_only && target_exists {
-                if config.artist_from_album_artist {
-                    tag_jobs.push(TagJob {
-                        src: path.to_path_buf(),
-                        dst: target_path,
-                    });
-                }
+            if config.tags_only && target_exists && config.artist_from_album_artist {
+                tag_jobs.push(TagJob {
+                    src: path.to_path_buf(),
+                    dst: target_path,
+                });
             } else {
                 jobs.push(Job {
                     src: path.to_path_buf(),
                     dst: target_path,
                 });
             }
+        } else if config.tags_only && target_exists && config.artist_from_album_artist {
+            tag_jobs.push(TagJob {
+                src: path.to_path_buf(),
+                dst: target_path,
+            });
         }
     }
 
