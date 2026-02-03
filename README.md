@@ -41,10 +41,6 @@ cargo run -- --source "D:\Music\FLAC" --target "D:\Music\MP3" --gui
 
 The GUI includes folder pickers and a live progress bar.
 
-## Screenshot
-
-![GUI screenshot](assets/gui.png)
-
 Dry run (plan only):
 
 ```bash
