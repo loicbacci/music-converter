@@ -200,7 +200,7 @@ fn normalize_args(args: Args, no_args: bool, settings: &Settings) -> Result<Conf
             debug_covers: settings.debug_covers.unwrap_or(false),
             artist_from_album_artist: settings.artist_from_album_artist.unwrap_or(false),
             tags_only: settings.tags_only.unwrap_or(false),
-            interactive: if args.no_interactive { false } else { true },
+            interactive: !args.no_interactive,
         });
     }
 
@@ -1178,20 +1178,18 @@ fn normalize_ffmpeg_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         use std::path::Prefix;
-        if let Some(prefix) = path.components().next() {
-            if let std::path::Component::Prefix(prefix_component) = prefix {
-                match prefix_component.kind() {
-                    Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(_, _) => {
-                        let text = path.to_string_lossy();
-                        if let Some(stripped) = text.strip_prefix(r"\\?\UNC\") {
-                            return PathBuf::from(format!(r"\\{}", stripped));
-                        }
-                        if let Some(stripped) = text.strip_prefix(r"\\?\") {
-                            return PathBuf::from(stripped.to_string());
-                        }
+        if let Some(std::path::Component::Prefix(prefix_component)) = path.components().next() {
+            match prefix_component.kind() {
+                Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(_, _) => {
+                    let text = path.to_string_lossy();
+                    if let Some(stripped) = text.strip_prefix(r"\\?\UNC\") {
+                        return PathBuf::from(format!(r"\\{stripped}"));
                     }
-                    _ => {}
+                    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+                        return PathBuf::from(stripped.to_string());
+                    }
                 }
+                _ => {}
             }
         }
     }
@@ -1906,7 +1904,7 @@ fn interactive_tui(
             format!("Target: {}", display_path(&config.target))
         };
 
-        let items = vec![
+        let items = [
             ItemRow {
                 label: source_display,
                 description: "FLAC library root (required). Press Enter to edit.",
