@@ -7,6 +7,9 @@ on:
       - "v*"
   pull_request:
 
+permissions:
+  contents: write
+
 jobs:
   build-test:
     runs-on: ubuntu-latest
@@ -66,11 +69,11 @@ jobs:
             bin: music-converter
             asset: music-converter-macos-aarch64
             use_cross: false
-          - os: windows-latest
-            target: aarch64-pc-windows-msvc
+          - os: ubuntu-latest
+            target: aarch64-pc-windows-gnu
             bin: music-converter.exe
             asset: music-converter-windows-aarch64.exe
-            use_cross: false
+            use_cross: true
     steps:
       - name: Checkout
         uses: actions/checkout@v4

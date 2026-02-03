@@ -1,3 +1,11 @@
+//! music-converter: CLI/TUI tool that mirrors a FLAC library as MP3 using ffmpeg.
+//!
+//! Core flow:
+//! 1) Scan the source library and build a plan.
+//! 2) Convert or copy only what is needed.
+//! 3) Optionally delete extras from the target.
+//! 4) Save last-used settings for the next run.
+
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -25,6 +33,7 @@ use std::{
 };
 use walkdir::WalkDir;
 
+/// Command-line arguments. Most values map 1:1 to Config.
 #[derive(Parser, Debug)]
 #[command(author, version, about)]
 struct Args {
@@ -64,6 +73,9 @@ struct Args {
     /// Set MP3 artist tag from the FLAC album artist tag.
     #[arg(long, default_value_t = false)]
     artist_from_album_artist: bool,
+    /// Update tags without re-encoding existing MP3 files.
+    #[arg(long, default_value_t = false)]
+    tags_only: bool,
     /// Show interactive TUI option selector before running.
     #[arg(long, default_value_t = false)]
     interactive: bool,
@@ -72,34 +84,48 @@ struct Args {
     no_interactive: bool,
 }
 
+/// A single FLAC->MP3 conversion job.
 #[derive(Clone, Debug)]
 struct Job {
     src: PathBuf,
     dst: PathBuf,
 }
 
+/// A single cover copy/resize job.
 #[derive(Clone, Debug)]
 struct CopyJob {
     src: PathBuf,
     dst: PathBuf,
 }
 
+/// A metadata-only update job (no audio re-encode).
+#[derive(Clone, Debug)]
+struct TagJob {
+    src: PathBuf,
+    dst: PathBuf,
+}
+
+/// A batch of work computed from the filesystem scan.
 #[derive(Debug)]
 struct Plan {
     jobs: Vec<Job>,
     copy_jobs: Vec<CopyJob>,
+    tag_jobs: Vec<TagJob>,
     deletions: Vec<PathBuf>,
     source_dirs: HashSet<PathBuf>,
 }
 
+/// Results summary from one run.
 #[derive(Default, Debug)]
 struct Summary {
     converted: usize,
     copied: usize,
+    tags_updated: usize,
     failed: usize,
     deleted: usize,
 }
 
+/// Persisted settings stored on disk between runs.
 #[derive(Default, Debug)]
 struct Settings {
     source: Option<PathBuf>,
@@ -108,6 +134,7 @@ struct Settings {
     overwrite_covers: Option<bool>,
     debug_covers: Option<bool>,
     artist_from_album_artist: Option<bool>,
+    tags_only: Option<bool>,
     cover_quality: Option<u8>,
     threads: Option<usize>,
 }
@@ -127,6 +154,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Runtime configuration after merging CLI args and persisted settings.
 #[derive(Clone, Debug)]
 struct Config {
     source: Option<PathBuf>,
@@ -141,9 +169,12 @@ struct Config {
     cover_quality: u8,
     debug_covers: bool,
     artist_from_album_artist: bool,
+    tags_only: bool,
     interactive: bool,
 }
 
+/// Merge CLI args with settings and defaults.
+/// When no args are provided, default to TUI with settings-backed values.
 fn normalize_args(args: Args, no_args: bool, settings: &Settings) -> Result<Config> {
     if no_args {
         return Ok(Config {
@@ -158,15 +189,16 @@ fn normalize_args(args: Args, no_args: bool, settings: &Settings) -> Result<Conf
                 .unwrap_or_else(default_threads)
                 .max(1),
             ffmpeg: args.ffmpeg,
-            overwrite_covers: settings.overwrite_covers.unwrap_or(false),
-            cover_quality: settings.cover_quality.unwrap_or(4).clamp(2, 31),
-            debug_covers: settings.debug_covers.unwrap_or(false),
-            artist_from_album_artist: settings.artist_from_album_artist.unwrap_or(false),
-            interactive: if args.no_interactive {
-                false
-            } else {
-                true
-            },
+        overwrite_covers: settings.overwrite_covers.unwrap_or(false),
+        cover_quality: settings.cover_quality.unwrap_or(4).clamp(2, 31),
+        debug_covers: settings.debug_covers.unwrap_or(false),
+        artist_from_album_artist: settings.artist_from_album_artist.unwrap_or(false),
+        tags_only: settings.tags_only.unwrap_or(false),
+        interactive: if args.no_interactive {
+            false
+        } else {
+            true
+        },
         });
     }
 
@@ -195,6 +227,7 @@ fn normalize_args(args: Args, no_args: bool, settings: &Settings) -> Result<Conf
         cover_quality: args.cover_quality.clamp(2, 31),
         debug_covers: args.debug_covers,
         artist_from_album_artist: args.artist_from_album_artist,
+        tags_only: args.tags_only,
         interactive: if args.no_interactive {
             false
         } else if args.interactive {
@@ -205,10 +238,12 @@ fn normalize_args(args: Args, no_args: bool, settings: &Settings) -> Result<Conf
     })
 }
 
+/// Canonicalize a path and fail if it does not exist.
 fn canonicalize_existing(path: &Path) -> Result<PathBuf> {
     fs::canonicalize(path).map_err(|err| anyhow!("{err}"))
 }
 
+/// Convert a path to absolute (without checking existence).
 fn to_abs(path: &Path) -> Result<PathBuf> {
     if path.is_absolute() {
         Ok(path.to_path_buf())
@@ -217,6 +252,7 @@ fn to_abs(path: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Ensure source and target are provided and valid.
 fn require_paths(config: &Config) -> Result<(PathBuf, PathBuf)> {
     let source = config
         .source
@@ -229,25 +265,31 @@ fn require_paths(config: &Config) -> Result<(PathBuf, PathBuf)> {
     validate_paths(&source, &target)
 }
 
+/// Validate that source and target are distinct and not nested.
 fn validate_paths(source: &Path, target: &Path) -> Result<(PathBuf, PathBuf)> {
     let source = canonicalize_existing(source)
         .with_context(|| format!("Source path not found: {}", source.display()))?;
     let target_abs = to_abs(target)?;
+    // Normalize for safe comparison while keeping original paths for actual I/O.
     let source_norm = normalize_path(&source);
     let target_norm = normalize_path(&target_abs);
 
-    if source_norm == target_norm {
+    let source_cmp = normalize_path_for_compare(&source_norm);
+    let target_cmp = normalize_path_for_compare(&target_norm);
+
+    if source_cmp == target_cmp {
         return Err(anyhow!("Target must be a separate folder (different from source)."));
     }
-    if target_norm.starts_with(&source_norm) {
+    if is_subpath(&source_cmp, &target_cmp) {
         return Err(anyhow!("Target must not be inside the source folder."));
     }
-    if source_norm.starts_with(&target_norm) {
+    if is_subpath(&target_cmp, &source_cmp) {
         return Err(anyhow!("Source must not be inside the target folder."));
     }
     Ok((source, target_abs))
 }
 
+/// Normalize path components (resolves "." and ".." in the string).
 fn normalize_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -262,12 +304,56 @@ fn normalize_path(path: &Path) -> PathBuf {
     out
 }
 
+/// Normalize a path into a comparison-friendly string.
+/// On Windows, comparison is case-insensitive and separator-normalized.
+fn normalize_path_for_compare(path: &Path) -> String {
+    let sep = std::path::MAIN_SEPARATOR;
+    let mut text = path.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        text = text.to_ascii_lowercase();
+    }
+    text = text.replace(['/', '\\'], &sep.to_string());
+    let mut out = String::with_capacity(text.len());
+    let mut prev_sep = false;
+    for ch in text.chars() {
+        let is_sep = ch == sep;
+        if is_sep && prev_sep {
+            continue;
+        }
+        out.push(ch);
+        prev_sep = is_sep;
+    }
+    if out.len() > 1 && out.ends_with(sep) {
+        out.pop();
+    }
+    out
+}
+
+/// True if child is a strict subpath of parent, or equal.
+fn is_subpath(parent: &str, child: &str) -> bool {
+    if parent == child {
+        return true;
+    }
+    if !child.starts_with(parent) {
+        return false;
+    }
+    let sep = std::path::MAIN_SEPARATOR;
+    child
+        .chars()
+        .nth(parent.chars().count())
+        .map(|ch| ch == sep)
+        .unwrap_or(false)
+}
+
+/// Default thread count for parallel conversions.
 fn default_threads() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
 }
 
+/// True if the path ends in ".flac" (case-insensitive).
 fn is_flac(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -275,6 +361,7 @@ fn is_flac(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// True if the filename is exactly "cover.jpg" (case-insensitive).
 fn is_cover(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -282,11 +369,17 @@ fn is_cover(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Build a plan by scanning the source and target libraries.
+///
+/// - Adds conversion jobs for stale/missing MP3 files.
+/// - Adds copy jobs for stale/missing cover.jpg files.
+/// - Marks extra target files for deletion.
 fn build_plan(config: &Config) -> Result<Plan> {
     let (source, target) = require_paths(config)?;
 
     let mut jobs = Vec::new();
     let mut copy_jobs = Vec::new();
+    let mut tag_jobs = Vec::new();
     let mut expected_files = HashSet::new();
     let mut source_dirs = HashSet::new();
 
@@ -344,10 +437,20 @@ fn build_plan(config: &Config) -> Result<Plan> {
         };
 
         if needs_convert {
-            jobs.push(Job {
-                src: path.to_path_buf(),
-                dst: target_path,
-            });
+            let target_exists = target_path.exists();
+            if config.tags_only && target_exists {
+                if config.artist_from_album_artist {
+                    tag_jobs.push(TagJob {
+                        src: path.to_path_buf(),
+                        dst: target_path,
+                    });
+                }
+            } else {
+                jobs.push(Job {
+                    src: path.to_path_buf(),
+                    dst: target_path,
+                });
+            }
         }
     }
 
@@ -370,17 +473,21 @@ fn build_plan(config: &Config) -> Result<Plan> {
     Ok(Plan {
         jobs,
         copy_jobs,
+        tag_jobs,
         deletions,
         source_dirs,
     })
 }
 
+/// Print a summary of planned work.
 fn print_plan(plan: &Plan) {
     println!("Planned conversions: {}", plan.jobs.len());
     println!("Planned cover copies: {}", plan.copy_jobs.len());
+    println!("Planned tag updates: {}", plan.tag_jobs.len());
     println!("Planned deletions: {}", plan.deletions.len());
 }
 
+/// Run the CLI flow (non-TUI).
 fn run_cli(config: Config) -> Result<()> {
     let plan = build_plan(&config)?;
     if config.dry_run {
@@ -391,6 +498,7 @@ fn run_cli(config: Config) -> Result<()> {
 
     if plan.jobs.is_empty()
         && plan.copy_jobs.is_empty()
+        && plan.tag_jobs.is_empty()
         && (!config.delete || plan.deletions.is_empty())
     {
         println!("Nothing to do.");
@@ -403,8 +511,8 @@ fn run_cli(config: Config) -> Result<()> {
 
     let summary = execute_plan(&plan, &config, None, None)?;
     println!(
-        "Done. Converted: {}, Copied covers: {}, Deleted: {}, Failed: {}",
-        summary.converted, summary.copied, summary.deleted, summary.failed
+        "Done. Converted: {}, Tags updated: {}, Copied covers: {}, Deleted: {}, Failed: {}",
+        summary.converted, summary.tags_updated, summary.copied, summary.deleted, summary.failed
     );
 
     if summary.failed > 0 {
@@ -415,6 +523,7 @@ fn run_cli(config: Config) -> Result<()> {
     Ok(())
 }
 
+/// Ask for confirmation before deleting files.
 fn confirm_deletions(deletions: &[PathBuf]) -> Result<()> {
     println!("About to delete {} files.", deletions.len());
     let preview = deletions.iter().take(10);
@@ -435,6 +544,8 @@ fn confirm_deletions(deletions: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// Execute conversions, cover processing, and deletions.
+/// Optionally receives a cancel flag that stops new work.
 fn execute_plan(
     plan: &Plan,
     config: &Config,
@@ -475,16 +586,17 @@ fn execute_plan(
         remove_empty_dirs(&target, &protected)?;
     }
 
-    if plan.copy_jobs.is_empty() && plan.jobs.is_empty() {
+    if plan.copy_jobs.is_empty() && plan.jobs.is_empty() && plan.tag_jobs.is_empty() {
         return Ok(summary);
     }
 
     let errors = Arc::new(Mutex::new(Vec::new()));
     let conv_ok = Arc::new(AtomicUsize::new(0));
     let copy_ok = Arc::new(AtomicUsize::new(0));
+    let tag_ok = Arc::new(AtomicUsize::new(0));
     let failed = Arc::new(AtomicUsize::new(0));
 
-    let total_tasks = plan.jobs.len() + plan.copy_jobs.len();
+    let total_tasks = plan.jobs.len() + plan.copy_jobs.len() + plan.tag_jobs.len();
     let bar = progress
         .as_ref()
         .map(|handle| handle.progress.clone())
@@ -500,16 +612,20 @@ fn execute_plan(
 
     let ffmpeg = config.ffmpeg.clone();
     let artist_from_album_artist = config.artist_from_album_artist;
+    let tags_only = config.tags_only;
     let ffprobe = ffprobe_path(&ffmpeg);
     let cover_quality = config.cover_quality;
     let debug_covers = config.debug_covers;
+    // Shared cancel flag to stop starting new work.
     let cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     pool.install(|| {
         let conv_ok = conv_ok.clone();
         let copy_ok = copy_ok.clone();
+        let tag_ok = tag_ok.clone();
         let failed = failed.clone();
         let cancel_copy = cancel.clone();
         let cancel_conv = cancel.clone();
+        let cancel_tags = cancel.clone();
 
         plan.copy_jobs.par_iter().for_each(|job| {
             if cancel_copy.load(Ordering::Relaxed) {
@@ -573,6 +689,31 @@ fn execute_plan(
             }
             bar.inc(1);
         });
+
+        plan.tag_jobs.par_iter().for_each(|job| {
+            if cancel_tags.load(Ordering::Relaxed) {
+                return;
+            }
+            if tags_only && artist_from_album_artist {
+                if let Err(err) = update_tags(job, &ffmpeg, &ffprobe) {
+                    errors
+                        .lock()
+                        .push(format!("{} -> {}: {err}", job.src.display(), job.dst.display()));
+                    failed.fetch_add(1, Ordering::Relaxed);
+                    if let Some(handle) = &progress {
+                        handle.failed.fetch_add(1, Ordering::Relaxed);
+                        handle.push_event(format!("Failed: {}", job.dst.display()));
+                    }
+                } else {
+                    tag_ok.fetch_add(1, Ordering::Relaxed);
+                    if let Some(handle) = &progress {
+                        handle.tags_updated.fetch_add(1, Ordering::Relaxed);
+                        handle.push_event(format!("Tags updated: {}", job.dst.display()));
+                    }
+                }
+            }
+            bar.inc(1);
+        });
     });
 
     bar.finish_and_clear();
@@ -581,6 +722,7 @@ fn execute_plan(
     summary.failed = failed.load(Ordering::Relaxed);
     summary.converted = conv_ok.load(Ordering::Relaxed);
     summary.copied = copy_ok.load(Ordering::Relaxed);
+    summary.tags_updated = tag_ok.load(Ordering::Relaxed);
 
     if !errors.is_empty() {
         for line in errors.iter().take(10) {
@@ -594,6 +736,7 @@ fn execute_plan(
     Ok(summary)
 }
 
+/// Convert a single FLAC file to MP3 using ffmpeg.
 fn convert_one(
     job: &Job,
     ffmpeg: &Path,
@@ -650,6 +793,65 @@ fn convert_one(
     Ok(())
 }
 
+/// Update tags on an existing MP3 without re-encoding audio.
+fn update_tags(job: &TagJob, ffmpeg: &Path, ffprobe: &Path) -> Result<()> {
+    if let Some(parent) = job.dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let src = normalize_ffmpeg_path(&job.dst);
+    let dst = normalize_ffmpeg_path(&job.dst);
+    let tmp = dst.with_extension("mp3.tmp");
+
+    let (album_artist, album_artist_sort) = match album_artist_tags(&job.src, ffprobe) {
+        Some(tags) => tags,
+        None => return Ok(()),
+    };
+
+    let mut cmd = Command::new(ffmpeg);
+    cmd.stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-nostats")
+        .arg("-y")
+        .arg("-i")
+        .arg(&src)
+        .arg("-c")
+        .arg("copy")
+        .arg("-map_metadata")
+        .arg("0")
+        .arg("-id3v2_version")
+        .arg("3")
+        .arg("-metadata")
+        .arg(format!("artist={album_artist}"));
+
+    if let Some(sort) = album_artist_sort {
+        cmd.arg("-metadata").arg(format!("artistsort={sort}"));
+    }
+
+    let output = cmd.arg(&tmp).output()
+        .with_context(|| format!("Failed to run ffmpeg for {}", job.dst.display()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.lines().next().unwrap_or("unknown error");
+        return Err(anyhow!(
+            "ffmpeg exited with status {} ({detail})",
+            output.status
+        ));
+    }
+
+    if dst.exists() {
+        let _ = fs::remove_file(&dst);
+    }
+    fs::rename(&tmp, &dst)?;
+
+    Ok(())
+}
+
+/// Read album artist tags with ffprobe to support artist/artist sort overrides.
 fn album_artist_tags(src: &Path, ffprobe: &Path) -> Option<(String, Option<String>)> {
     let src = normalize_ffmpeg_path(src);
     let ffprobe = normalize_ffmpeg_path(ffprobe);
@@ -699,6 +901,8 @@ fn album_artist_tags(src: &Path, ffprobe: &Path) -> Option<(String, Option<Strin
     album_artist.map(|artist| (artist, album_artist_sort))
 }
 
+/// Resize and re-encode cover.jpg with ffmpeg.
+/// Falls back if the build does not support "-progressive".
 fn process_cover(
     job: &CopyJob,
     ffmpeg: &Path,
@@ -744,6 +948,7 @@ fn process_cover(
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("Unrecognized option 'progressive'") {
+            // Fallback for ffmpeg builds without "-progressive" support.
             output = Command::new(ffmpeg)
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -793,6 +998,7 @@ fn process_cover(
     }
 }
 
+/// Return image dimensions (width, height) using ffprobe.
 fn image_info(path: &Path, ffprobe: &Path) -> Option<(u32, u32)> {
     let path = normalize_ffmpeg_path(path);
     let ffprobe = normalize_ffmpeg_path(ffprobe);
@@ -822,6 +1028,7 @@ fn image_info(path: &Path, ffprobe: &Path) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
+/// Format dimensions for debug output.
 fn fmt_dims(info: Option<(u32, u32)>) -> String {
     match info {
         Some((w, h)) => format!("{w}x{h}"),
@@ -829,16 +1036,19 @@ fn fmt_dims(info: Option<(u32, u32)>) -> String {
     }
 }
 
+/// File size in KB (rounded down).
 fn file_size_kb(path: &Path) -> u64 {
     fs::metadata(path).map(|m| m.len() / 1024).unwrap_or(0)
 }
 
+/// Settings file path in the current working directory.
 fn settings_path() -> PathBuf {
     std::env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join(".music-converter.settings")
 }
 
+/// Load settings from disk. Missing file = defaults.
 fn load_settings(path: &Path) -> Settings {
     let contents = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -865,6 +1075,7 @@ fn load_settings(path: &Path) -> Settings {
             "artist_from_album_artist" => {
                 settings.artist_from_album_artist = parse_bool(value)
             }
+            "tags_only" => settings.tags_only = parse_bool(value),
             "cover_quality" => settings.cover_quality = value.parse::<u8>().ok(),
             "threads" => settings.threads = value.parse::<usize>().ok(),
             _ => {}
@@ -873,6 +1084,7 @@ fn load_settings(path: &Path) -> Settings {
     settings
 }
 
+/// Persist settings for the next run.
 fn save_settings(path: &Path, config: &Config) -> Result<()> {
     let mut lines = Vec::new();
     lines.push("# music-converter settings".to_string());
@@ -899,12 +1111,14 @@ fn save_settings(path: &Path, config: &Config) -> Result<()> {
         "artist_from_album_artist={}",
         config.artist_from_album_artist
     ));
+    lines.push(format!("tags_only={}", config.tags_only));
     lines.push(format!("cover_quality={}", config.cover_quality));
     lines.push(format!("threads={}", config.threads));
     fs::write(path, lines.join("\n"))?;
     Ok(())
 }
 
+/// Parse common boolean strings from the settings file.
 fn parse_bool(value: &str) -> Option<bool> {
     match value {
         "true" | "1" | "yes" | "on" => Some(true),
@@ -913,6 +1127,7 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
+/// Find ffprobe next to ffmpeg when possible.
 fn ffprobe_path(ffmpeg: &Path) -> PathBuf {
     let file = ffmpeg.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if file.eq_ignore_ascii_case("ffmpeg")
@@ -930,6 +1145,8 @@ fn ffprobe_path(ffmpeg: &Path) -> PathBuf {
     }
 }
 
+/// ffmpeg does not always accept verbatim Windows paths (\\?\...).
+/// Convert to a normal path when needed.
 fn normalize_ffmpeg_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
@@ -954,6 +1171,7 @@ fn normalize_ffmpeg_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Remove empty directories after deletions, but keep source-mirroring dirs.
 fn remove_empty_dirs(root: &Path, protected: &HashSet<PathBuf>) -> Result<()> {
     if !root.exists() {
         return Ok(());
@@ -976,17 +1194,20 @@ fn remove_empty_dirs(root: &Path, protected: &HashSet<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// Shared progress state for the TUI.
 #[derive(Clone)]
 struct ProgressHandle {
     progress: ProgressBar,
     completed: Arc<AtomicUsize>,
     copied: Arc<AtomicUsize>,
+    tags_updated: Arc<AtomicUsize>,
     failed: Arc<AtomicUsize>,
     deletions_done: Arc<AtomicUsize>,
     events: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl ProgressHandle {
+    /// Push a new line to the "recent activity" list.
     fn push_event(&self, text: String) {
         let mut events = self.events.lock();
         events.push_front(text);
@@ -996,12 +1217,14 @@ impl ProgressHandle {
     }
 }
 
+/// Run the TUI flow (interactive setup + progress screen).
 fn run_tui(mut config: Config, settings: &Settings) -> Result<()> {
     let mut terminal = setup_terminal()?;
     let mut worker_plan = if config.interactive {
         Plan {
             jobs: Vec::new(),
             copy_jobs: Vec::new(),
+            tag_jobs: Vec::new(),
             deletions: Vec::new(),
             source_dirs: HashSet::new(),
         }
@@ -1018,6 +1241,7 @@ fn run_tui(mut config: Config, settings: &Settings) -> Result<()> {
     if !config.interactive
         && worker_plan.jobs.is_empty()
         && worker_plan.copy_jobs.is_empty()
+        && worker_plan.tag_jobs.is_empty()
         && (!config.delete || worker_plan.deletions.is_empty())
     {
         println!("Nothing to do.");
@@ -1026,6 +1250,7 @@ fn run_tui(mut config: Config, settings: &Settings) -> Result<()> {
 
     let completed = Arc::new(AtomicUsize::new(0));
     let copied = Arc::new(AtomicUsize::new(0));
+    let tags_updated = Arc::new(AtomicUsize::new(0));
     let failed = Arc::new(AtomicUsize::new(0));
     let deletions_done = Arc::new(AtomicUsize::new(0));
     let events = Arc::new(Mutex::new(VecDeque::new()));
@@ -1037,6 +1262,7 @@ fn run_tui(mut config: Config, settings: &Settings) -> Result<()> {
         progress: ProgressBar::hidden(),
         completed: completed.clone(),
         copied: copied.clone(),
+        tags_updated: tags_updated.clone(),
         failed: failed.clone(),
         deletions_done: deletions_done.clone(),
         events: events.clone(),
@@ -1058,6 +1284,7 @@ fn run_tui(mut config: Config, settings: &Settings) -> Result<()> {
         };
         if worker_plan.jobs.is_empty()
             && worker_plan.copy_jobs.is_empty()
+            && worker_plan.tag_jobs.is_empty()
             && (!config.delete || worker_plan.deletions.is_empty())
         {
             restore_terminal(terminal)?;
@@ -1082,6 +1309,7 @@ fn run_tui(mut config: Config, settings: &Settings) -> Result<()> {
     }
 
     let total_copies = worker_plan.copy_jobs.len();
+    let total_tags = worker_plan.tag_jobs.len();
     let total_jobs = worker_plan.jobs.len();
     let total_deletions = if config.delete {
         worker_plan.deletions.len()
@@ -1109,6 +1337,7 @@ fn run_tui(mut config: Config, settings: &Settings) -> Result<()> {
         let total = total_jobs;
         let done_count = completed.load(Ordering::Relaxed);
         let copied_count = copied.load(Ordering::Relaxed);
+        let tags_count = tags_updated.load(Ordering::Relaxed);
         let failed_count = failed.load(Ordering::Relaxed);
         let del_total = total_deletions;
         let del_done = deletions_done.load(Ordering::Relaxed);
@@ -1144,6 +1373,7 @@ fn run_tui(mut config: Config, settings: &Settings) -> Result<()> {
             let mut lines = Vec::new();
             lines.push(format!("Deletions: {del_done}/{del_total}"));
             lines.push(format!("Cover copies: {copied_count}/{total_copies}"));
+            lines.push(format!("Tag updates: {tags_count}/{total_tags}"));
             lines.push(format!("Threads: {}", ui_config.threads));
             lines.push(String::from("Press Q/Esc to cancel"));
             lines.push(String::from(""));
@@ -1192,8 +1422,12 @@ fn run_tui(mut config: Config, settings: &Settings) -> Result<()> {
     match final_result {
         Ok(summary) => {
             println!(
-                "Done. Converted: {}, Copied covers: {}, Deleted: {}, Failed: {}",
-                summary.converted, summary.copied, summary.deleted, summary.failed
+                "Done. Converted: {}, Tags updated: {}, Copied covers: {}, Deleted: {}, Failed: {}",
+                summary.converted,
+                summary.tags_updated,
+                summary.copied,
+                summary.deleted,
+                summary.failed
             );
             if summary.failed > 0 {
                 Err(anyhow!("One or more conversions failed."))
@@ -1206,6 +1440,7 @@ fn run_tui(mut config: Config, settings: &Settings) -> Result<()> {
     }
 }
 
+/// Configure terminal in raw + alternate screen mode.
 fn setup_terminal() -> Result<Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>> {
     use crossterm::{execute, terminal};
     terminal::enable_raw_mode()?;
@@ -1216,6 +1451,7 @@ fn setup_terminal() -> Result<Terminal<ratatui::backend::CrosstermBackend<std::i
     Ok(terminal)
 }
 
+/// Restore terminal state after TUI exits.
 fn restore_terminal(
     mut terminal: Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
 ) -> Result<()> {
@@ -1226,6 +1462,7 @@ fn restore_terminal(
     Ok(())
 }
 
+/// Interactive option picker and path editor.
 fn interactive_tui(
     terminal: &mut Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
     config: &mut Config,
@@ -1250,6 +1487,7 @@ fn interactive_tui(
     state.select(Some(0));
     let mut editing: Option<(EditField, String, usize)> = None;
     let mut last_error: Option<String> = None;
+    let mut dirty = false;
 
     loop {
         struct ItemRow {
@@ -1303,6 +1541,12 @@ fn interactive_tui(
                 description:
                     "Set MP3 artist tag from FLAC album artist (also sets artistsort if available).",
                 toggle: Some(config.artist_from_album_artist),
+            },
+            ItemRow {
+                label: "Tags-only mode: ".to_string(),
+                description:
+                    "Update tags without re-encoding existing MP3 files (still converts missing files).",
+                toggle: Some(config.tags_only),
             },
         ];
 
@@ -1388,8 +1632,18 @@ fn interactive_tui(
                                     Some(PathBuf::from(text))
                                 };
                             match field {
-                                EditField::Source => config.source = value,
-                                EditField::Target => config.target = value,
+                                EditField::Source => {
+                                    if config.source != value {
+                                        dirty = true;
+                                    }
+                                    config.source = value;
+                                }
+                                EditField::Target => {
+                                    if config.target != value {
+                                        dirty = true;
+                                    }
+                                    config.target = value;
+                                }
                             }
                                 editing = None;
                             }
@@ -1438,7 +1692,12 @@ fn interactive_tui(
                     }
 
                 match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => return Ok(false),
+                    KeyCode::Char('q') | KeyCode::Esc => {
+                        if dirty {
+                            let _ = save_settings(&settings_path(), config);
+                        }
+                        return Ok(false);
+                    }
                     KeyCode::Char('s') | KeyCode::Char('S') => {
                         match (config.source.as_ref(), config.target.as_ref()) {
                             (Some(source), Some(target)) => match validate_paths(source, target) {
@@ -1446,6 +1705,9 @@ fn interactive_tui(
                                     config.source = Some(source);
                                     config.target = Some(target);
                                     last_error = None;
+                                    if dirty {
+                                        let _ = save_settings(&settings_path(), config);
+                                    }
                                     return Ok(true);
                                 }
                                 Err(err) => {
@@ -1498,10 +1760,26 @@ fn interactive_tui(
                         _ => {}
                     },
                     KeyCode::Char(' ') => match state.selected().unwrap_or(0) {
-                        2 => config.delete = !config.delete,
-                        3 => config.overwrite_covers = !config.overwrite_covers,
-                        4 => config.debug_covers = !config.debug_covers,
-                        5 => config.artist_from_album_artist = !config.artist_from_album_artist,
+                        2 => {
+                            config.delete = !config.delete;
+                            dirty = true;
+                        }
+                        3 => {
+                            config.overwrite_covers = !config.overwrite_covers;
+                            dirty = true;
+                        }
+                        4 => {
+                            config.debug_covers = !config.debug_covers;
+                            dirty = true;
+                        }
+                        5 => {
+                            config.artist_from_album_artist = !config.artist_from_album_artist;
+                            dirty = true;
+                        }
+                        6 => {
+                            config.tags_only = !config.tags_only;
+                            dirty = true;
+                        }
                         _ => {}
                     },
                     _ => {}
@@ -1511,6 +1789,7 @@ fn interactive_tui(
     }
 }
 
+/// Convenience for ON/OFF labels.
 fn on_off(value: bool) -> &'static str {
     if value {
         "ON"
@@ -1519,6 +1798,7 @@ fn on_off(value: bool) -> &'static str {
     }
 }
 
+/// Display a path in quotes, or "<unset>" if missing.
 fn display_path(path: &Option<PathBuf>) -> String {
     let inner = path
         .as_ref()
@@ -1527,9 +1807,241 @@ fn display_path(path: &Option<PathBuf>) -> String {
     format!("\"{inner}\"")
 }
 
+/// Render inline editor buffer with a visible cursor marker.
 fn render_edit(buffer: &str, cursor: usize) -> String {
     let mut chars: Vec<char> = buffer.chars().collect();
     let cursor = cursor.min(chars.len());
     chars.insert(cursor, '¦');
     chars.iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let mut base = std::env::temp_dir();
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        base.push(format!("music-converter-test-{name}-{stamp}"));
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    #[test]
+    fn is_subpath_respects_boundaries() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let parent = format!("{sep}a{sep}b");
+        let child = format!("{sep}a{sep}b{sep}c");
+        let not_child = format!("{sep}a{sep}bc");
+        assert!(is_subpath(&parent, &child));
+        assert!(!is_subpath(&parent, &not_child));
+    }
+
+    #[test]
+    fn normalize_path_for_compare_trims_separators() {
+        #[cfg(windows)]
+        let path = PathBuf::from(r"C:\Music\\");
+        #[cfg(not(windows))]
+        let path = PathBuf::from("/tmp//music/");
+        let normalized = normalize_path_for_compare(&path);
+        assert!(!normalized.ends_with(std::path::MAIN_SEPARATOR));
+    }
+
+    #[test]
+    fn validate_paths_rejects_nested() {
+        let root = temp_dir("validate");
+        let source = root.join("source");
+        let target = root.join("target");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        assert!(validate_paths(&source, &target).is_ok());
+        let nested = source.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        assert!(validate_paths(&source, &nested).is_err());
+        assert!(validate_paths(&nested, &target).is_ok());
+        let nested_target = target.join("inner");
+        fs::create_dir_all(&nested_target).unwrap();
+        assert!(validate_paths(&nested_target, &target).is_err());
+    }
+
+    #[test]
+    fn tags_only_creates_tag_jobs() {
+        let root = temp_dir("tags-only");
+        let source = root.join("source");
+        let target = root.join("target");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        let rel = PathBuf::from("Artist/Album/track.flac");
+        let source_file = source.join(&rel);
+        fs::create_dir_all(source_file.parent().unwrap()).unwrap();
+
+        let target_file = target.join(rel.with_extension("mp3"));
+        fs::create_dir_all(target_file.parent().unwrap()).unwrap();
+        fs::write(&target_file, b"mp3").unwrap();
+
+        // Ensure source mtime is newer than target.
+        std::thread::sleep(Duration::from_millis(10));
+        fs::write(&source_file, b"flac").unwrap();
+
+        let config = Config {
+            source: Some(source),
+            target: Some(target),
+            tui: false,
+            dry_run: false,
+            delete: false,
+            yes: false,
+            threads: 1,
+            ffmpeg: PathBuf::from("ffmpeg"),
+            overwrite_covers: false,
+            cover_quality: 4,
+            debug_covers: false,
+            artist_from_album_artist: true,
+            tags_only: true,
+            interactive: false,
+        };
+
+        let plan = build_plan(&config).unwrap();
+        assert_eq!(plan.jobs.len(), 0);
+        assert_eq!(plan.tag_jobs.len(), 1);
+    }
+
+    #[test]
+    fn tags_only_missing_mp3_still_converts() {
+        let root = temp_dir("tags-only-missing");
+        let source = root.join("source");
+        let target = root.join("target");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        let rel = PathBuf::from("Artist/Album/track.flac");
+        let source_file = source.join(&rel);
+        fs::create_dir_all(source_file.parent().unwrap()).unwrap();
+        fs::write(&source_file, b"flac").unwrap();
+
+        let config = Config {
+            source: Some(source),
+            target: Some(target),
+            tui: false,
+            dry_run: false,
+            delete: false,
+            yes: false,
+            threads: 1,
+            ffmpeg: PathBuf::from("ffmpeg"),
+            overwrite_covers: false,
+            cover_quality: 4,
+            debug_covers: false,
+            artist_from_album_artist: true,
+            tags_only: true,
+            interactive: false,
+        };
+
+        let plan = build_plan(&config).unwrap();
+        assert_eq!(plan.jobs.len(), 1);
+        assert_eq!(plan.tag_jobs.len(), 0);
+    }
+
+    #[test]
+    fn build_plan_detects_cover_and_deletions() {
+        let root = temp_dir("plan-cover-delete");
+        let source = root.join("source");
+        let target = root.join("target");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        let cover_rel = PathBuf::from("Artist/Album/cover.jpg");
+        let cover_src = source.join(&cover_rel);
+        fs::create_dir_all(cover_src.parent().unwrap()).unwrap();
+        fs::write(&cover_src, b"jpg").unwrap();
+
+        let extra = target.join("extra.txt");
+        fs::write(&extra, b"extra").unwrap();
+
+        let config = Config {
+            source: Some(source),
+            target: Some(target),
+            tui: false,
+            dry_run: false,
+            delete: true,
+            yes: false,
+            threads: 1,
+            ffmpeg: PathBuf::from("ffmpeg"),
+            overwrite_covers: false,
+            cover_quality: 4,
+            debug_covers: false,
+            artist_from_album_artist: false,
+            tags_only: false,
+            interactive: false,
+        };
+
+        let plan = build_plan(&config).unwrap();
+        assert_eq!(plan.copy_jobs.len(), 1);
+        assert_eq!(plan.deletions.len(), 1);
+    }
+
+    #[test]
+    fn load_save_settings_roundtrip() {
+        let root = temp_dir("settings");
+        let path = root.join("settings.txt");
+        let config = Config {
+            source: Some(PathBuf::from("C:\\Music\\FLAC")),
+            target: Some(PathBuf::from("C:\\Music\\MP3")),
+            tui: false,
+            dry_run: false,
+            delete: true,
+            yes: false,
+            threads: 3,
+            ffmpeg: PathBuf::from("ffmpeg"),
+            overwrite_covers: true,
+            cover_quality: 6,
+            debug_covers: true,
+            artist_from_album_artist: true,
+            tags_only: true,
+            interactive: false,
+        };
+
+        save_settings(&path, &config).unwrap();
+        let loaded = load_settings(&path);
+        assert_eq!(loaded.source, config.source);
+        assert_eq!(loaded.target, config.target);
+        assert_eq!(loaded.delete, Some(true));
+        assert_eq!(loaded.overwrite_covers, Some(true));
+        assert_eq!(loaded.debug_covers, Some(true));
+        assert_eq!(loaded.artist_from_album_artist, Some(true));
+        assert_eq!(loaded.tags_only, Some(true));
+        assert_eq!(loaded.cover_quality, Some(6));
+        assert_eq!(loaded.threads, Some(3));
+    }
+
+    #[test]
+    fn parse_bool_accepts_common_values() {
+        assert_eq!(parse_bool("true"), Some(true));
+        assert_eq!(parse_bool("1"), Some(true));
+        assert_eq!(parse_bool("yes"), Some(true));
+        assert_eq!(parse_bool("on"), Some(true));
+        assert_eq!(parse_bool("false"), Some(false));
+        assert_eq!(parse_bool("0"), Some(false));
+        assert_eq!(parse_bool("no"), Some(false));
+        assert_eq!(parse_bool("off"), Some(false));
+        assert_eq!(parse_bool("maybe"), None);
+    }
+
+    #[test]
+    fn render_edit_inserts_cursor() {
+        assert_eq!(render_edit("abc", 0), "¦abc");
+        assert_eq!(render_edit("abc", 1), "a¦bc");
+        assert_eq!(render_edit("abc", 3), "abc¦");
+    }
+
+    #[test]
+    fn display_path_wraps_quotes() {
+        let path = Some(PathBuf::from("C:\\Music"));
+        assert_eq!(display_path(&path), "\"C:\\Music\"");
+        assert_eq!(display_path(&None), "\"<unset>\"");
+    }
 }
