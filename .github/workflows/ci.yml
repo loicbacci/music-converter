@@ -69,11 +69,11 @@ jobs:
             bin: music-converter
             asset: music-converter-macos-aarch64
             use_cross: false
-          - os: ubuntu-latest
-            target: aarch64-pc-windows-gnu
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
             bin: music-converter.exe
             asset: music-converter-windows-aarch64.exe
-            use_cross: true
+            use_cross: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4

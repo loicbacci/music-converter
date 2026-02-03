@@ -9,10 +9,8 @@
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use eframe::egui;
-use rfd::FileDialog;
 use indicatif::{ProgressBar, ProgressStyle};
 use parking_lot::Mutex;
-use rayon::prelude::*;
 use ratatui::{
     layout::{Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
@@ -20,6 +18,8 @@ use ratatui::{
     widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph},
     Terminal,
 };
+use rayon::prelude::*;
+use rfd::FileDialog;
 use std::{
     collections::{HashSet, VecDeque},
     fs,
@@ -193,10 +193,7 @@ fn normalize_args(args: Args, no_args: bool, settings: &Settings) -> Result<Conf
             dry_run: false,
             delete: settings.delete.unwrap_or(true),
             yes: false,
-            threads: settings
-                .threads
-                .unwrap_or_else(default_threads)
-                .max(1),
+            threads: settings.threads.unwrap_or_else(default_threads).max(1),
             ffmpeg: args.ffmpeg,
             overwrite_covers: settings.overwrite_covers.unwrap_or(false),
             cover_quality: settings.cover_quality.unwrap_or(4).clamp(2, 31),
@@ -275,7 +272,12 @@ fn require_paths(config: &Config) -> Result<(PathBuf, PathBuf)> {
 fn validate_paths(source: &Path, target: &Path) -> Result<(PathBuf, PathBuf)> {
     let source = canonicalize_existing(source)
         .with_context(|| format!("Source path not found: {}", source.display()))?;
-    let target_abs = to_abs(target)?;
+    let target_abs = if target.exists() {
+        canonicalize_existing(target)
+            .with_context(|| format!("Target path not found: {}", target.display()))?
+    } else {
+        to_abs(target)?
+    };
     // Normalize for safe comparison while keeping original paths for actual I/O.
     let source_norm = normalize_path(&source);
     let target_norm = normalize_path(&target_abs);
@@ -284,7 +286,9 @@ fn validate_paths(source: &Path, target: &Path) -> Result<(PathBuf, PathBuf)> {
     let target_cmp = normalize_path_for_compare(&target_norm);
 
     if source_cmp == target_cmp {
-        return Err(anyhow!("Target must be a separate folder (different from source)."));
+        return Err(anyhow!(
+            "Target must be a separate folder (different from source)."
+        ));
     }
     if is_subpath(&source_cmp, &target_cmp) {
         return Err(anyhow!("Target must not be inside the source folder."));
@@ -608,8 +612,7 @@ fn execute_plan(
         .map(|handle| handle.progress.clone())
         .unwrap_or_else(|| ProgressBar::new(total_tasks as u64));
     bar.set_style(
-        ProgressStyle::with_template("[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len}")
-            .unwrap(),
+        ProgressStyle::with_template("[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len}").unwrap(),
     );
 
     let pool = rayon::ThreadPoolBuilder::new()
@@ -658,9 +661,11 @@ fn execute_plan(
                     }
                 }
                 Err(err) => {
-                    errors
-                        .lock()
-                        .push(format!("{} -> {}: {err}", job.src.display(), job.dst.display()));
+                    errors.lock().push(format!(
+                        "{} -> {}: {err}",
+                        job.src.display(),
+                        job.dst.display()
+                    ));
                     failed.fetch_add(1, Ordering::Relaxed);
                     if let Some(handle) = &progress {
                         handle.failed.fetch_add(1, Ordering::Relaxed);
@@ -675,12 +680,12 @@ fn execute_plan(
             if cancel_conv.load(Ordering::Relaxed) {
                 return;
             }
-            if let Err(err) =
-                convert_one(job, &ffmpeg, &ffprobe, artist_from_album_artist)
-            {
-                errors
-                    .lock()
-                    .push(format!("{} -> {}: {err}", job.src.display(), job.dst.display()));
+            if let Err(err) = convert_one(job, &ffmpeg, &ffprobe, artist_from_album_artist) {
+                errors.lock().push(format!(
+                    "{} -> {}: {err}",
+                    job.src.display(),
+                    job.dst.display()
+                ));
                 failed.fetch_add(1, Ordering::Relaxed);
                 if let Some(handle) = &progress {
                     handle.failed.fetch_add(1, Ordering::Relaxed);
@@ -702,9 +707,11 @@ fn execute_plan(
             }
             if tags_only && artist_from_album_artist {
                 if let Err(err) = update_tags(job, &ffmpeg, &ffprobe) {
-                    errors
-                        .lock()
-                        .push(format!("{} -> {}: {err}", job.src.display(), job.dst.display()));
+                    errors.lock().push(format!(
+                        "{} -> {}: {err}",
+                        job.src.display(),
+                        job.dst.display()
+                    ));
                     failed.fetch_add(1, Ordering::Relaxed);
                     if let Some(handle) = &progress {
                         handle.failed.fetch_add(1, Ordering::Relaxed);
@@ -784,7 +791,9 @@ fn convert_one(
         }
     }
 
-    let output = cmd.arg(&dst).output()
+    let output = cmd
+        .arg(&dst)
+        .output()
         .with_context(|| format!("Failed to run ffmpeg for {}", job.src.display()))?;
 
     if !output.status.success() {
@@ -837,7 +846,9 @@ fn update_tags(job: &TagJob, ffmpeg: &Path, ffprobe: &Path) -> Result<()> {
         cmd.arg("-metadata").arg(format!("artistsort={sort}"));
     }
 
-    let output = cmd.arg(&tmp).output()
+    let output = cmd
+        .arg(&tmp)
+        .output()
         .with_context(|| format!("Failed to run ffmpeg for {}", job.dst.display()))?;
 
     if !output.status.success() {
@@ -894,7 +905,9 @@ fn album_artist_tags(src: &Path, ffprobe: &Path) -> Option<(String, Option<Strin
                     album_artist = Some(value);
                 }
             }
-            "album_artist_sort" | "albumartistsort" | "albumartistsortorder"
+            "album_artist_sort"
+            | "albumartistsort"
+            | "albumartistsortorder"
             | "album_artist_sort_order" => {
                 if album_artist_sort.is_none() {
                     album_artist_sort = Some(value);
@@ -1073,14 +1086,24 @@ fn load_settings(path: &Path) -> Settings {
         };
         let value = value.trim();
         match key.trim() {
-            "source" => settings.source = if value.is_empty() { None } else { Some(PathBuf::from(value)) },
-            "target" => settings.target = if value.is_empty() { None } else { Some(PathBuf::from(value)) },
+            "source" => {
+                settings.source = if value.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(value))
+                }
+            }
+            "target" => {
+                settings.target = if value.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(value))
+                }
+            }
             "delete" => settings.delete = parse_bool(value),
             "overwrite_covers" => settings.overwrite_covers = parse_bool(value),
             "debug_covers" => settings.debug_covers = parse_bool(value),
-            "artist_from_album_artist" => {
-                settings.artist_from_album_artist = parse_bool(value)
-            }
+            "artist_from_album_artist" => settings.artist_from_album_artist = parse_bool(value),
             "tags_only" => settings.tags_only = parse_bool(value),
             "cover_quality" => settings.cover_quality = value.parse::<u8>().ok(),
             "threads" => settings.threads = value.parse::<usize>().ok(),
@@ -1136,9 +1159,7 @@ fn parse_bool(value: &str) -> Option<bool> {
 /// Find ffprobe next to ffmpeg when possible.
 fn ffprobe_path(ffmpeg: &Path) -> PathBuf {
     let file = ffmpeg.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if file.eq_ignore_ascii_case("ffmpeg")
-        || file.eq_ignore_ascii_case("ffmpeg.exe")
-    {
+    if file.eq_ignore_ascii_case("ffmpeg") || file.eq_ignore_ascii_case("ffmpeg.exe") {
         let mut ffprobe = ffmpeg.to_path_buf();
         ffprobe.set_file_name(if file.to_ascii_lowercase().ends_with(".exe") {
             "ffprobe.exe"
@@ -1193,7 +1214,10 @@ fn remove_empty_dirs(root: &Path, protected: &HashSet<PathBuf>) -> Result<()> {
         if dir == root || protected.contains(&dir) {
             continue;
         }
-        if fs::read_dir(&dir).map(|mut i| i.next().is_none()).unwrap_or(false) {
+        if fs::read_dir(&dir)
+            .map(|mut i| i.next().is_none())
+            .unwrap_or(false)
+        {
             let _ = fs::remove_dir(&dir);
         }
     }
@@ -1426,7 +1450,9 @@ fn run_tui(mut config: Config, settings: &Settings) -> Result<()> {
                 .block(Block::default().borders(Borders::ALL).title("Conversions"))
                 .gauge_style(Style::default().fg(Color::Cyan))
                 .ratio(ratio)
-                .label(format!("{done_count}/{total} completed, {failed_count} failed"));
+                .label(format!(
+                    "{done_count}/{total} completed, {failed_count} failed"
+                ));
             frame.render_widget(gauge, chunks[1]);
 
             let mut lines = Vec::new();
@@ -1442,13 +1468,8 @@ fn run_tui(mut config: Config, settings: &Settings) -> Result<()> {
                 lines.push(item.clone());
             }
 
-            let list = List::new(
-                lines
-                    .into_iter()
-                    .map(ListItem::new)
-                    .collect::<Vec<_>>(),
-            )
-            .block(Block::default().borders(Borders::ALL).title("Details"));
+            let list = List::new(lines.into_iter().map(ListItem::new).collect::<Vec<_>>())
+                .block(Block::default().borders(Borders::ALL).title("Details"));
             frame.render_widget(list, chunks[2]);
         })?;
 
@@ -1457,8 +1478,7 @@ fn run_tui(mut config: Config, settings: &Settings) -> Result<()> {
                 if key.kind == crossterm::event::KeyEventKind::Press
                     && matches!(
                         key.code,
-                        crossterm::event::KeyCode::Char('q')
-                            | crossterm::event::KeyCode::Esc
+                        crossterm::event::KeyCode::Char('q') | crossterm::event::KeyCode::Esc
                     )
                 {
                     cancel.store(true, Ordering::Relaxed);
@@ -1474,9 +1494,10 @@ fn run_tui(mut config: Config, settings: &Settings) -> Result<()> {
 
     restore_terminal(terminal)?;
 
-    let final_result = result.lock().take().unwrap_or_else(|| {
-        Err(anyhow!("Worker thread did not return a result."))
-    });
+    let final_result = result
+        .lock()
+        .take()
+        .unwrap_or_else(|| Err(anyhow!("Worker thread did not return a result.")));
 
     match final_result {
         Ok(summary) => {
@@ -1509,12 +1530,8 @@ fn run_gui(mut config: Config, settings: &Settings) -> Result<()> {
 
     let app = GuiApp::new(config);
     let options = eframe::NativeOptions::default();
-    eframe::run_native(
-        "music-converter",
-        options,
-        Box::new(|_cc| Box::new(app)),
-    )
-    .map_err(|err| anyhow!("GUI failed: {err}"))?;
+    eframe::run_native("music-converter", options, Box::new(|_cc| Box::new(app)))
+        .map_err(|err| anyhow!("GUI failed: {err}"))?;
     Ok(())
 }
 
@@ -1777,9 +1794,8 @@ impl eframe::App for GuiApp {
                 let copied = progress.copied.load(Ordering::Relaxed);
                 let tags = progress.tags_updated.load(Ordering::Relaxed);
                 let dels = progress.deletions_done.load(Ordering::Relaxed);
-                let total_all = progress.totals.conversions
-                    + progress.totals.covers
-                    + progress.totals.tags;
+                let total_all =
+                    progress.totals.conversions + progress.totals.covers + progress.totals.tags;
                 let done_all = done + copied + tags;
                 if total_all > 0 {
                     let frac = (done_all as f32) / (total_all as f32);
@@ -2003,16 +2019,16 @@ fn interactive_tui(
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
-                    if let Some((field, buffer, cursor)) = &mut editing {
-                        let mut chars: Vec<char> = buffer.chars().collect();
-                        match key.code {
-                            KeyCode::Enter => {
-                                let text = buffer.trim();
-                                let value = if text.is_empty() {
-                                    None
-                                } else {
-                                    Some(PathBuf::from(text))
-                                };
+                if let Some((field, buffer, cursor)) = &mut editing {
+                    let mut chars: Vec<char> = buffer.chars().collect();
+                    match key.code {
+                        KeyCode::Enter => {
+                            let text = buffer.trim();
+                            let value = if text.is_empty() {
+                                None
+                            } else {
+                                Some(PathBuf::from(text))
+                            };
                             match field {
                                 EditField::Source => {
                                     if config.source != value {
@@ -2027,51 +2043,51 @@ fn interactive_tui(
                                     config.target = value;
                                 }
                             }
-                                editing = None;
-                            }
-                            KeyCode::Esc => {
-                                editing = None;
-                            }
-                            KeyCode::Backspace => {
-                                if *cursor > 0 && *cursor <= chars.len() {
-                                    chars.remove(*cursor - 1);
-                                    *cursor -= 1;
-                                    *buffer = chars.iter().collect();
-                                }
-                            }
-                            KeyCode::Delete => {
-                                if *cursor < chars.len() {
-                                    chars.remove(*cursor);
-                                    *buffer = chars.iter().collect();
-                                }
-                            }
-                            KeyCode::Left => {
-                                if *cursor > 0 {
-                                    *cursor -= 1;
-                                }
-                            }
-                            KeyCode::Right => {
-                                if *cursor < chars.len() {
-                                    *cursor += 1;
-                                }
-                            }
-                            KeyCode::Home => {
-                                *cursor = 0;
-                            }
-                            KeyCode::End => {
-                                *cursor = chars.len();
-                            }
-                            KeyCode::Char(ch) => {
-                                if *cursor <= chars.len() {
-                                    chars.insert(*cursor, ch);
-                                    *cursor += 1;
-                                    *buffer = chars.iter().collect();
-                                }
-                            }
-                            _ => {}
+                            editing = None;
                         }
-                        continue;
+                        KeyCode::Esc => {
+                            editing = None;
+                        }
+                        KeyCode::Backspace => {
+                            if *cursor > 0 && *cursor <= chars.len() {
+                                chars.remove(*cursor - 1);
+                                *cursor -= 1;
+                                *buffer = chars.iter().collect();
+                            }
+                        }
+                        KeyCode::Delete => {
+                            if *cursor < chars.len() {
+                                chars.remove(*cursor);
+                                *buffer = chars.iter().collect();
+                            }
+                        }
+                        KeyCode::Left => {
+                            if *cursor > 0 {
+                                *cursor -= 1;
+                            }
+                        }
+                        KeyCode::Right => {
+                            if *cursor < chars.len() {
+                                *cursor += 1;
+                            }
+                        }
+                        KeyCode::Home => {
+                            *cursor = 0;
+                        }
+                        KeyCode::End => {
+                            *cursor = chars.len();
+                        }
+                        KeyCode::Char(ch) => {
+                            if *cursor <= chars.len() {
+                                chars.insert(*cursor, ch);
+                                *cursor += 1;
+                                *buffer = chars.iter().collect();
+                            }
+                        }
+                        _ => {}
                     }
+                    continue;
+                }
 
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => {
@@ -2086,7 +2102,6 @@ fn interactive_tui(
                                 Ok((source, target)) => {
                                     config.source = Some(source);
                                     config.target = Some(target);
-                                    last_error = None;
                                     if dirty {
                                         let _ = save_settings(&settings_path(), config);
                                     }
@@ -2097,8 +2112,7 @@ fn interactive_tui(
                                 }
                             },
                             _ => {
-                                last_error =
-                                    Some("Source and target are required.".to_string());
+                                last_error = Some("Source and target are required.".to_string());
                             }
                         }
                     }
@@ -2120,11 +2134,7 @@ fn interactive_tui(
                                 .map(|p| p.to_string_lossy().to_string())
                                 .unwrap_or_default();
                             let cursor = buffer.chars().count();
-                            editing = Some((
-                                EditField::Source,
-                                buffer,
-                                cursor,
-                            ));
+                            editing = Some((EditField::Source, buffer, cursor));
                         }
                         1 => {
                             let buffer = config
@@ -2133,11 +2143,7 @@ fn interactive_tui(
                                 .map(|p| p.to_string_lossy().to_string())
                                 .unwrap_or_default();
                             let cursor = buffer.chars().count();
-                            editing = Some((
-                                EditField::Target,
-                                buffer,
-                                cursor,
-                            ));
+                            editing = Some((EditField::Target, buffer, cursor));
                         }
                         _ => {}
                     },
@@ -2168,15 +2174,6 @@ fn interactive_tui(
                 }
             }
         }
-    }
-}
-
-/// Convenience for ON/OFF labels.
-fn on_off(value: bool) -> &'static str {
-    if value {
-        "ON"
-    } else {
-        "OFF"
     }
 }
 
@@ -2275,6 +2272,7 @@ mod tests {
             source: Some(source),
             target: Some(target),
             tui: false,
+            gui: false,
             dry_run: false,
             delete: false,
             yes: false,
@@ -2310,6 +2308,7 @@ mod tests {
             source: Some(source),
             target: Some(target),
             tui: false,
+            gui: false,
             dry_run: false,
             delete: false,
             yes: false,
@@ -2348,6 +2347,7 @@ mod tests {
             source: Some(source),
             target: Some(target),
             tui: false,
+            gui: false,
             dry_run: false,
             delete: true,
             yes: false,
@@ -2374,6 +2374,7 @@ mod tests {
             source: Some(PathBuf::from("C:\\Music\\FLAC")),
             target: Some(PathBuf::from("C:\\Music\\MP3")),
             tui: false,
+            gui: false,
             dry_run: false,
             delete: true,
             yes: false,
