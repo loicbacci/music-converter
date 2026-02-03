@@ -21,7 +21,7 @@ cargo run --
 cargo run -- --source "D:\Music\FLAC" --target "D:\Music\MP3"
 ```
 
-No-args mode (opens TUI with interactive options):
+No-args mode (opens GUI):
 
 ```bash
 cargo run --
@@ -32,6 +32,14 @@ TUI mode:
 ```bash
 cargo run -- --source "D:\Music\FLAC" --target "D:\Music\MP3" --tui
 ```
+
+GUI mode:
+
+```bash
+cargo run -- --source "D:\Music\FLAC" --target "D:\Music\MP3" --gui
+```
+
+The GUI includes folder pickers and a live progress bar.
 
 Dry run (plan only):
 
@@ -60,6 +68,7 @@ Builds a sync plan, converts missing/stale MP3s, copies covers, and deletes extr
 | `--source` | path | none | FLAC library root (required). |
 | `--target` | path | none | MP3 library root (required). |
 | `--tui` | bool | false | Use the TUI. |
+| `--gui` | bool | false | Use the desktop GUI. |
 | `--interactive` | bool | false | Show interactive selector before running. |
 | `--no-interactive` | bool | false | Skip interactive selector. |
 | `--dry-run` | bool | false | Plan only; do not change files. |
@@ -77,6 +86,7 @@ Builds a sync plan, converts missing/stale MP3s, copies covers, and deletes extr
 
 ```
 --tui            Enable TUI mode
+--gui            Enable GUI mode
 --dry-run        Show planned actions without changes
 --delete false   Disable deletion in target
 --yes            Skip confirmation prompts
@@ -96,7 +106,7 @@ TUI controls
 
 Notes
 - When using `--tui`, the interactive screen shows by default. Use `--no-interactive` to skip it.
-- When no arguments are provided, the app starts the TUI with the interactive screen by default.
+- When no arguments are provided, the app starts the GUI by default.
 - Last chosen options are saved to `.music-converter.settings` in the current directory and loaded on the next run.
 ```
 

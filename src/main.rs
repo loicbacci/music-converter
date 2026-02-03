@@ -8,6 +8,8 @@
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
+use eframe::egui;
+use rfd::FileDialog;
 use indicatif::{ProgressBar, ProgressStyle};
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -46,6 +48,9 @@ struct Args {
     /// Enable TUI mode.
     #[arg(long, default_value_t = false)]
     tui: bool,
+    /// Enable GUI mode.
+    #[arg(long, default_value_t = false)]
+    gui: bool,
     /// Dry-run (plan only).
     #[arg(long, default_value_t = false)]
     dry_run: bool,
@@ -147,6 +152,8 @@ fn main() -> Result<()> {
 
     if config.tui {
         run_tui(config, &settings)?;
+    } else if config.gui {
+        run_gui(config, &settings)?;
     } else {
         run_cli(config)?;
     }
@@ -160,6 +167,7 @@ struct Config {
     source: Option<PathBuf>,
     target: Option<PathBuf>,
     tui: bool,
+    gui: bool,
     dry_run: bool,
     delete: bool,
     yes: bool,
@@ -180,7 +188,8 @@ fn normalize_args(args: Args, no_args: bool, settings: &Settings) -> Result<Conf
         return Ok(Config {
             source: settings.source.clone(),
             target: settings.target.clone(),
-            tui: true,
+            tui: false,
+            gui: true,
             dry_run: false,
             delete: settings.delete.unwrap_or(true),
             yes: false,
@@ -189,16 +198,12 @@ fn normalize_args(args: Args, no_args: bool, settings: &Settings) -> Result<Conf
                 .unwrap_or_else(default_threads)
                 .max(1),
             ffmpeg: args.ffmpeg,
-        overwrite_covers: settings.overwrite_covers.unwrap_or(false),
-        cover_quality: settings.cover_quality.unwrap_or(4).clamp(2, 31),
-        debug_covers: settings.debug_covers.unwrap_or(false),
-        artist_from_album_artist: settings.artist_from_album_artist.unwrap_or(false),
-        tags_only: settings.tags_only.unwrap_or(false),
-        interactive: if args.no_interactive {
-            false
-        } else {
-            true
-        },
+            overwrite_covers: settings.overwrite_covers.unwrap_or(false),
+            cover_quality: settings.cover_quality.unwrap_or(4).clamp(2, 31),
+            debug_covers: settings.debug_covers.unwrap_or(false),
+            artist_from_album_artist: settings.artist_from_album_artist.unwrap_or(false),
+            tags_only: settings.tags_only.unwrap_or(false),
+            interactive: if args.no_interactive { false } else { true },
         });
     }
 
@@ -218,6 +223,7 @@ fn normalize_args(args: Args, no_args: bool, settings: &Settings) -> Result<Conf
         source,
         target,
         tui: args.tui,
+        gui: args.gui,
         dry_run: args.dry_run,
         delete: args.delete,
         yes: args.yes,
@@ -1206,6 +1212,23 @@ struct ProgressHandle {
     events: Arc<Mutex<VecDeque<String>>>,
 }
 
+struct GuiProgress {
+    completed: Arc<AtomicUsize>,
+    copied: Arc<AtomicUsize>,
+    tags_updated: Arc<AtomicUsize>,
+    failed: Arc<AtomicUsize>,
+    deletions_done: Arc<AtomicUsize>,
+    events: Arc<Mutex<VecDeque<String>>>,
+    totals: GuiTotals,
+}
+
+struct GuiTotals {
+    conversions: usize,
+    covers: usize,
+    tags: usize,
+    deletions: usize,
+}
+
 impl ProgressHandle {
     /// Push a new line to the "recent activity" list.
     fn push_event(&self, text: String) {
@@ -1215,6 +1238,42 @@ impl ProgressHandle {
             events.pop_back();
         }
     }
+}
+
+fn make_gui_progress(plan: &Plan) -> (ProgressHandle, GuiProgress) {
+    let completed = Arc::new(AtomicUsize::new(0));
+    let copied = Arc::new(AtomicUsize::new(0));
+    let tags_updated = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(AtomicUsize::new(0));
+    let deletions_done = Arc::new(AtomicUsize::new(0));
+    let events = Arc::new(Mutex::new(VecDeque::new()));
+
+    let handle = ProgressHandle {
+        progress: ProgressBar::hidden(),
+        completed: completed.clone(),
+        copied: copied.clone(),
+        tags_updated: tags_updated.clone(),
+        failed: failed.clone(),
+        deletions_done: deletions_done.clone(),
+        events: events.clone(),
+    };
+
+    let gui = GuiProgress {
+        completed,
+        copied,
+        tags_updated,
+        failed,
+        deletions_done,
+        events,
+        totals: GuiTotals {
+            conversions: plan.jobs.len(),
+            covers: plan.copy_jobs.len(),
+            tags: plan.tag_jobs.len(),
+            deletions: plan.deletions.len(),
+        },
+    };
+
+    (handle, gui)
 }
 
 /// Run the TUI flow (interactive setup + progress screen).
@@ -1437,6 +1496,329 @@ fn run_tui(mut config: Config, settings: &Settings) -> Result<()> {
             }
         }
         Err(err) => Err(err),
+    }
+}
+
+fn run_gui(mut config: Config, settings: &Settings) -> Result<()> {
+    if config.source.is_none() {
+        config.source = settings.source.clone();
+    }
+    if config.target.is_none() {
+        config.target = settings.target.clone();
+    }
+
+    let app = GuiApp::new(config);
+    let options = eframe::NativeOptions::default();
+    eframe::run_native(
+        "music-converter",
+        options,
+        Box::new(|_cc| Box::new(app)),
+    )
+    .map_err(|err| anyhow!("GUI failed: {err}"))?;
+    Ok(())
+}
+
+struct GuiApp {
+    config: Config,
+    source_input: String,
+    target_input: String,
+    status: String,
+    last_error: Option<String>,
+    running: bool,
+    progress: Option<GuiProgress>,
+    result: Arc<Mutex<Option<Result<Summary>>>>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl GuiApp {
+    fn new(config: Config) -> Self {
+        let source_input = config
+            .source
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let target_input = config
+            .target
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        Self {
+            config,
+            source_input,
+            target_input,
+            status: "Idle".to_string(),
+            last_error: None,
+            running: false,
+            progress: None,
+            result: Arc::new(Mutex::new(None)),
+            cancel: None,
+        }
+    }
+
+    fn sync_config_paths(&mut self) {
+        let source = self.source_input.trim();
+        self.config.source = if source.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(source))
+        };
+        let target = self.target_input.trim();
+        self.config.target = if target.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(target))
+        };
+    }
+}
+
+impl eframe::App for GuiApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.running {
+            if let Some(result) = self.result.lock().take() {
+                self.running = false;
+                self.cancel = None;
+                match result {
+                    Ok(summary) => {
+                        self.status = format!(
+                            "Done. Converted: {}, Tags updated: {}, Covers: {}, Deleted: {}, Failed: {}",
+                            summary.converted,
+                            summary.tags_updated,
+                            summary.copied,
+                            summary.deleted,
+                            summary.failed
+                        );
+                        self.last_error = None;
+                    }
+                    Err(err) => {
+                        self.status = "Failed".to_string();
+                        self.last_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading("music-converter");
+            ui.separator();
+
+            ui.horizontal(|ui| {
+                ui.label("Source");
+                ui.text_edit_singleline(&mut self.source_input);
+                if ui.button("Browse").clicked() {
+                    if let Some(path) = FileDialog::new().pick_folder() {
+                        self.source_input = path.to_string_lossy().to_string();
+                    }
+                }
+            });
+            ui.label(
+                egui::RichText::new("FLAC library root (required).")
+                    .color(egui::Color32::from_gray(120))
+                    .size(12.0),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Target");
+                ui.text_edit_singleline(&mut self.target_input);
+                if ui.button("Browse").clicked() {
+                    if let Some(path) = FileDialog::new().pick_folder() {
+                        self.target_input = path.to_string_lossy().to_string();
+                    }
+                }
+            });
+            ui.label(
+                egui::RichText::new("MP3 library root (required). Must be separate from source.")
+                    .color(egui::Color32::from_gray(120))
+                    .size(12.0),
+            );
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.label("Options");
+            ui.add_space(4.0);
+            ui.group(|ui| {
+                ui.checkbox(&mut self.config.delete, "Delete extras");
+                ui.label(
+                    egui::RichText::new("Remove files in target that are not in source.")
+                        .color(egui::Color32::from_gray(120))
+                        .size(12.0),
+                );
+            });
+            ui.add_space(4.0);
+            ui.group(|ui| {
+                ui.checkbox(&mut self.config.overwrite_covers, "Overwrite covers");
+                ui.label(
+                    egui::RichText::new("Always rewrite cover.jpg even if it already exists.")
+                        .color(egui::Color32::from_gray(120))
+                        .size(12.0),
+                );
+            });
+            ui.add_space(4.0);
+            ui.group(|ui| {
+                ui.checkbox(&mut self.config.debug_covers, "Debug covers");
+                ui.label(
+                    egui::RichText::new("Print cover resize dimensions and sizes.")
+                        .color(egui::Color32::from_gray(120))
+                        .size(12.0),
+                );
+            });
+            ui.add_space(4.0);
+            ui.group(|ui| {
+                ui.checkbox(
+                    &mut self.config.artist_from_album_artist,
+                    "Artist from album artist",
+                );
+                ui.label(
+                    egui::RichText::new("Set MP3 artist tags from FLAC album artist.")
+                        .color(egui::Color32::from_gray(120))
+                        .size(12.0),
+                );
+            });
+            ui.add_space(4.0);
+            ui.group(|ui| {
+                ui.checkbox(&mut self.config.tags_only, "Tags-only (no re-encode)");
+                ui.label(
+                    egui::RichText::new("Update tags without re-encoding existing MP3 files.")
+                        .color(egui::Color32::from_gray(120))
+                        .size(12.0),
+                );
+            });
+            ui.add_space(4.0);
+            ui.group(|ui| {
+                ui.checkbox(&mut self.config.dry_run, "Dry run");
+                ui.label(
+                    egui::RichText::new("Plan only; do not change files.")
+                        .color(egui::Color32::from_gray(120))
+                        .size(12.0),
+                );
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.running, egui::Button::new("Start"))
+                    .clicked()
+                {
+                    self.sync_config_paths();
+                    match require_paths(&self.config) {
+                        Ok((source, target)) => {
+                            self.config.source = Some(source);
+                            self.config.target = Some(target);
+                        }
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                            return;
+                        }
+                    }
+
+                    let plan = match build_plan(&self.config) {
+                        Ok(plan) => plan,
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                            return;
+                        }
+                    };
+
+                    if plan.jobs.is_empty()
+                        && plan.copy_jobs.is_empty()
+                        && plan.tag_jobs.is_empty()
+                        && (!self.config.delete || plan.deletions.is_empty())
+                    {
+                        self.status = "Nothing to do.".to_string();
+                        return;
+                    }
+
+                    if self.config.dry_run {
+                        self.status = format!(
+                            "Planned conversions: {}, covers: {}, tags: {}, deletions: {}",
+                            plan.jobs.len(),
+                            plan.copy_jobs.len(),
+                            plan.tag_jobs.len(),
+                            plan.deletions.len()
+                        );
+                        let _ = save_settings(&settings_path(), &self.config);
+                        return;
+                    }
+
+                    let (handle, gui_progress) = make_gui_progress(&plan);
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let result = self.result.clone();
+                    let config = self.config.clone();
+                    self.progress = Some(gui_progress);
+                    self.cancel = Some(cancel.clone());
+                    self.running = true;
+                    self.status = "Running...".to_string();
+                    self.last_error = None;
+                    let _ = save_settings(&settings_path(), &self.config);
+
+                    std::thread::spawn(move || {
+                        let res = execute_plan(&plan, &config, Some(handle), Some(cancel));
+                        *result.lock() = Some(res);
+                    });
+                }
+
+                if ui
+                    .add_enabled(self.running, egui::Button::new("Cancel"))
+                    .clicked()
+                {
+                    if let Some(cancel) = &self.cancel {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+
+            if let Some(error) = &self.last_error {
+                ui.colored_label(egui::Color32::RED, error);
+            }
+            ui.label(&self.status);
+
+            if let Some(progress) = &self.progress {
+                ui.separator();
+                let done = progress.completed.load(Ordering::Relaxed);
+                let failed = progress.failed.load(Ordering::Relaxed);
+                let copied = progress.copied.load(Ordering::Relaxed);
+                let tags = progress.tags_updated.load(Ordering::Relaxed);
+                let dels = progress.deletions_done.load(Ordering::Relaxed);
+                let total_all = progress.totals.conversions
+                    + progress.totals.covers
+                    + progress.totals.tags;
+                let done_all = done + copied + tags;
+                if total_all > 0 {
+                    let frac = (done_all as f32) / (total_all as f32);
+                    ui.add(egui::ProgressBar::new(frac).show_percentage());
+                }
+
+                ui.label(format!(
+                    "Conversions: {done}/{total} (failed {failed})",
+                    total = progress.totals.conversions
+                ));
+                ui.label(format!(
+                    "Cover copies: {copied}/{total}",
+                    total = progress.totals.covers
+                ));
+                ui.label(format!(
+                    "Tag updates: {tags}/{total}",
+                    total = progress.totals.tags
+                ));
+                ui.label(format!(
+                    "Deletions: {dels}/{total}",
+                    total = progress.totals.deletions
+                ));
+
+                let events = progress.events.lock();
+                if !events.is_empty() {
+                    ui.separator();
+                    ui.label("Recent activity:");
+                    for line in events.iter() {
+                        ui.label(line);
+                    }
+                }
+            }
+        });
+
+        ctx.request_repaint_after(Duration::from_millis(120));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = save_settings(&settings_path(), &self.config);
     }
 }
 
